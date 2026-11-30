@@ -116,16 +116,16 @@ rosrun teleop_twist_keyboard teleop_twist_keyboard.py
 | `wheel_radius` | double | `0.07625` | 轮半径，m，取自 `hero.urdf.xacro` |
 | `half_wheelbase` | double | `0.2` | 前/后轮到 base_link 的 x 距离，m |
 | `half_track` | double | `0.2` | 左/右轮到 base_link 的 y 距离，m |
-| `max_effort` | double | `8.0` | 单轮力矩上限，N·m |
+| `max_effort` | double | `5.0` | 单轮力矩上限，N·m（yaml 配 `5.0` 与 URDF 一致；代码保底默认 `3.0`） |
 | `max_wheel_speed` | double | `20.0` | 单轮角速度上限，rad/s |
 | `max_wheel_acceleration` | double | `5.0` | 单轮角加速度上限，rad/s²；`<= 0` 关闭限幅 |
 | `cmd_vel_timeout` | double | `0.5` | 超过该时间没有 `/cmd_vel` 就停车，s；`<= 0` 关闭 |
-| `velocity_mode` | string | `chassis` | `chassis` 或 `world` |
+| `velocity_mode` | string | `world`（yaml） | `chassis` 或 `world`（代码保底默认 `chassis`） |
 | `world_frame` | string | `odom` | world 模式下 `/cmd_vel` 所在的坐标系 |
 | `odom_frame` | string | `odom` | 里程计父坐标系 |
 | `base_frame` | string | `base_link` | 底盘坐标系 |
-| `target_wheel_speeds` | double[4] | `[0.2, 0.2, 0.2, 0.2]` | 没收到 `/cmd_vel` 时保持的测试转速，rad/s；演示 PID 跟踪用，正常运行时建议置 0 |
-| `gains/<joint>/{p,i,d}` | double | `8.0 / 2.0 / 0.0` | 每个轮子一套 PID，可用 `rqt_reconfigure` 在线改 |
+| `target_wheel_speeds` | double[4] | `[0.0, 0.0, 0.0, 0.0]` | 没收到 `/cmd_vel` 时保持的测试转速，rad/s；调试电机时置 0 防自转 |
+| `gains/<joint>/{p,i,d}` | double | `0.0 / 0.0 / 0.0` | 每个轮子一套 PID，调试时可用 `rqt_reconfigure` 在线整定 |
 | `gains/<joint>/{i_clamp_max,i_clamp_min,antiwindup}` | double/bool | `0.5 / -0.5 / true` | 积分限幅与抗饱和 |
 
 ## 算法
@@ -166,15 +166,15 @@ x += (vx*cos(mean_theta) - vy*sin(mean_theta)) * dt
 y += (vx*sin(mean_theta) + vy*cos(mean_theta)) * dt
 ```
 
-位姿同时发给 `/odom` 和 `odom -> base_link` 的 tf，两者同源。
+位姿同时以约 50 Hz 发给 `/odom` 和 `odom -> base_link` 的 tf，两者同源（积分本身在 1 kHz 控制周期内完成，并在归一化之前取中点航向角以避免跨 ±π 跳变）。
 
 ### 世界坐标系模式
 
-`/cmd_vel` 到达时，如果 `velocity_mode == world`，用 `tf_listener_.lookupTransform(base_frame, world_frame, ...)` 取旋转，把线速度旋到底盘系（`transform.getBasis() * v`，等价于 `tf::Transform::transformVector`）；角速度 `wz` 在平面内旋转不变，不做变换。tf 尚未发布时退化为用自己积分的 `odom_theta_` 旋转，并限流打印警告。
+`/cmd_vel` 通过 `realtime_tools::RealtimeBuffer` 传入控制循环。如果 `velocity_mode == world`，在 `update()` 每个周期实时把线速度从世界系旋到底盘系（`world_frame == odom_frame` 时直接用最新的 `odom_theta_` 零延迟旋转；若为 `map` 等外部坐标系，则通过 `tf_listener_.lookupTransform(base_frame, world_frame, ...)` 取旋转矩阵 `transform.getBasis() * v`，tf 尚未发布时退化为 `odom_theta_` 并限流打印警告）；角速度 `wz` 在平面内旋转不变，不做变换。
 
 ### 轮速控制
 
-`update()` 每个周期：确定目标轮速（`/cmd_vel` 有效 → 逆运动学；超时 → 0；从未收到 → `target_wheel_speeds`）→ 角速度限幅 → 加速度限幅 → 逐轮计算 `error = target - measured`，`control_toolbox::Pid::computeCommand(error, period)` 出力矩 → `max_effort` 限幅 → `setCommand()`。
+`update()` 每个周期：确定目标轮速（`/cmd_vel` 有效 → 世界/底盘坐标系转换 → 逆运动学；超时 → 0；从未收到 → `target_wheel_speeds`）→ 四轮等比例角速度限幅（保住运动方向）→ 加速度斜坡限幅 → 逐轮计算 `error = target - measured`，`control_toolbox::Pid::computeCommand(error, period)` 出力矩 → `max_effort` 限幅 → `setCommand()`。
 
 ## 实测（Gazebo 仿真）
 

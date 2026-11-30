@@ -11,6 +11,7 @@
 #include <hardware_interface/joint_command_interface.h>
 #include <nav_msgs/Odometry.h>
 #include <realtime_tools/realtime_publisher.h>
+#include <realtime_tools/realtime_buffer.h>
 #include <std_msgs/Float64MultiArray.h>
 #include <ros/ros.h>
 #include <tf/transform_broadcaster.h>
@@ -81,9 +82,12 @@ class HeroChassisController
   std::string base_frame_{"base_link"};
   std::string world_frame_{"odom"};
 
-  geometry_msgs::Twist target_velocity_;  ///< 底盘坐标系下的速度指令
-  bool cmd_vel_received_{false};
-  ros::Time last_cmd_vel_time_;
+  struct Command {
+    geometry_msgs::Twist velocity;
+    ros::Time stamp;
+    bool received{false};
+  };
+  realtime_tools::RealtimeBuffer<Command> command_buffer_;
 
   double odom_x_{0.0};
   double odom_y_{0.0};
@@ -93,6 +97,7 @@ class HeroChassisController
   ros::Subscriber cmd_vel_subscriber_;
   std::unique_ptr<realtime_tools::RealtimePublisher<nav_msgs::Odometry>>
       odom_publisher_;
+  ros::Time last_odom_publish_time_;
   std::unique_ptr<realtime_tools::RealtimePublisher<std_msgs::Float64MultiArray>>
       target_speed_publisher_;
   ros::Time last_speed_publish_time_;

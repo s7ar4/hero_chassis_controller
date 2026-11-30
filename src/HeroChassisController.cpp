@@ -153,9 +153,10 @@ void HeroChassisController::starting(const ros::Time &time) {
   odom_y_ = 0.0;
   odom_theta_ = 0.0;
   last_odom_time_ = time;
+  last_odom_publish_time_ = ros::Time();
+  last_speed_publish_time_ = ros::Time();
 
-  target_velocity_ = geometry_msgs::Twist();
-  cmd_vel_received_ = false;
+  command_buffer_.writeFromNonRT(Command{});
 
   ROS_INFO("Hero chassis controller started, odometry reset.");
 }
@@ -174,26 +175,77 @@ void HeroChassisController::update(const ros::Time &time,
   const double period_seconds = period.toSec();
 
   // 1) 期望轮速从哪来：/cmd_vel 逆运动学，或超时停车，或默认测试转速
-  const bool cmd_vel_active =
-      cmd_vel_received_ && cmd_vel_timeout_ > 0.0 &&
-      (time - last_cmd_vel_time_).toSec() <= cmd_vel_timeout_;
+  const Command latest_command = *command_buffer_.readFromRT();
+  const bool is_timed_out =
+      cmd_vel_timeout_ > 0.0 &&
+      (time - latest_command.stamp).toSec() > cmd_vel_timeout_;
+  const bool cmd_vel_active = latest_command.received && !is_timed_out;
 
   std::array<double, 4> desired_speeds = default_wheel_speeds_;
   if (cmd_vel_active) {
-    inverseKinematics(target_velocity_.linear.x, target_velocity_.linear.y,
-                      target_velocity_.angular.z, &desired_speeds);
-  } else if (cmd_vel_received_ && cmd_vel_timeout_ > 0.0) {
+    double vx_cmd = latest_command.velocity.linear.x;
+    double vy_cmd = latest_command.velocity.linear.y;
+    if (world_frame_mode_) {
+      if (world_frame_ == odom_frame_) {
+        // world_frame 就是自己积分的 odom 时，直接用最新的 odom_theta_（零延迟）
+        const double cos_yaw = std::cos(odom_theta_);
+        const double sin_yaw = std::sin(odom_theta_);
+        const double vx_base = cos_yaw * vx_cmd + sin_yaw * vy_cmd;
+        const double vy_base = -sin_yaw * vx_cmd + cos_yaw * vy_cmd;
+        vx_cmd = vx_base;
+        vy_cmd = vy_base;
+      } else {
+        // 若 world_frame 是 map 等外部坐标系，用非阻塞 tf 查询
+        try {
+          tf::StampedTransform transform;
+          tf_listener_.lookupTransform(base_frame_, world_frame_, ros::Time(0),
+                                       transform);
+          const tf::Vector3 linear_in_world(vx_cmd, vy_cmd, 0.0);
+          const tf::Vector3 linear_in_base =
+              transform.getBasis() * linear_in_world;
+          vx_cmd = linear_in_base.x();
+          vy_cmd = linear_in_base.y();
+        } catch (const tf::TransformException &exception) {
+          ROS_WARN_THROTTLE(1.0,
+                            "World frame velocity mode: tf unavailable (%s), "
+                            "falling back to integrated yaw.",
+                            exception.what());
+          const double cos_yaw = std::cos(odom_theta_);
+          const double sin_yaw = std::sin(odom_theta_);
+          const double vx_base = cos_yaw * vx_cmd + sin_yaw * vy_cmd;
+          const double vy_base = -sin_yaw * vx_cmd + cos_yaw * vy_cmd;
+          vx_cmd = vx_base;
+          vy_cmd = vy_base;
+        }
+      }
+    }
+    inverseKinematics(vx_cmd, vy_cmd, latest_command.velocity.angular.z,
+                      &desired_speeds);
+  } else if (latest_command.received) {
     desired_speeds.fill(0.0);
   }
 
-  // 把逆运动学算出的期望轮速发出来，方便和实际轮速逐项对表
+  // 若任一轮子超速，四个轮子按同一比例缩小，保持运动方向不失真
+  if (max_wheel_speed_ > 0.0) {
+    double max_abs_speed = 0.0;
+    for (double speed : desired_speeds) {
+      max_abs_speed = std::max(max_abs_speed, std::abs(speed));
+    }
+    if (max_abs_speed > max_wheel_speed_) {
+      const double scale = max_wheel_speed_ / max_abs_speed;
+      for (double &speed : desired_speeds) {
+        speed *= scale;
+      }
+    }
+  }
+
+  // 把限速后的期望轮速发出来，方便和实际轮速逐项对表
   publishTargetSpeeds(time, desired_speeds);
 
-  // 2) 加速度限制 + 角速度限幅，然后逐轮做 PID
+  // 2) 加速度限制，然后逐轮做 PID
   std::array<double, 4> measured_speeds{};
   for (std::size_t index = 0; index < wheel_joints_.size(); ++index) {
-    double command =
-        std::max(-max_wheel_speed_, std::min(max_wheel_speed_, desired_speeds[index]));
+    double command = desired_speeds[index];
 
     if (max_wheel_acceleration_ > 0.0 && period_seconds > 0.0) {
       const double max_delta = max_wheel_acceleration_ * period_seconds;
@@ -228,9 +280,10 @@ void HeroChassisController::update(const ros::Time &time,
   forwardKinematics(measured_speeds, &vx, &vy, &wz);
 
   // 用本周期内的平均航向角积分，比直接用末端航向角更接近真实轨迹
-  const double previous_theta = odom_theta_;
-  odom_theta_ = normalizeAngle(odom_theta_ + wz * delta_time);
-  const double mean_theta = 0.5 * (previous_theta + odom_theta_);
+  // 注意：必须在 normalizeAngle 折返之前计算中点角，否则跨过 ±pi 时平均角会反相 180°
+  const double delta_theta = wz * delta_time;
+  const double mean_theta = odom_theta_ + 0.5 * delta_theta;
+  odom_theta_ = normalizeAngle(odom_theta_ + delta_theta);
   odom_x_ += (vx * std::cos(mean_theta) - vy * std::sin(mean_theta)) * delta_time;
   odom_y_ += (vx * std::sin(mean_theta) + vy * std::cos(mean_theta)) * delta_time;
   last_odom_time_ = time;
@@ -240,34 +293,11 @@ void HeroChassisController::update(const ros::Time &time,
 
 void HeroChassisController::cmdVelCallback(
     const geometry_msgs::Twist &command) {
-  geometry_msgs::Twist target = command;
-
-  if (world_frame_mode_) {
-    // 选做 7：/cmd_vel 在世界坐标系 (odom/map) 下，用 tf 旋转到底盘坐标系
-    try {
-      tf::StampedTransform transform;
-      tf_listener_.lookupTransform(base_frame_, world_frame_, ros::Time(0),
-                                   transform);
-      const tf::Vector3 linear_in_world(command.linear.x, command.linear.y, 0.0);
-      const tf::Vector3 linear_in_base = transform.getBasis() * linear_in_world;
-      target.linear.x = linear_in_base.x();
-      target.linear.y = linear_in_base.y();
-    } catch (const tf::TransformException &exception) {
-      // tf 还没准备好时，退化成用自己积分出来的航向角做旋转
-      ROS_WARN_THROTTLE(1.0,
-                        "World frame velocity mode: tf unavailable (%s), "
-                        "falling back to integrated yaw.",
-                        exception.what());
-      target.linear.x = std::cos(odom_theta_) * command.linear.x +
-                        std::sin(odom_theta_) * command.linear.y;
-      target.linear.y = -std::sin(odom_theta_) * command.linear.x +
-                        std::cos(odom_theta_) * command.linear.y;
-    }
-  }
-
-  target_velocity_ = target;
-  last_cmd_vel_time_ = ros::Time::now();
-  cmd_vel_received_ = true;
+  Command command_msg;
+  command_msg.velocity = command;
+  command_msg.stamp = ros::Time::now();
+  command_msg.received = true;
+  command_buffer_.writeFromNonRT(command_msg);
 }
 
 void HeroChassisController::inverseKinematics(
@@ -299,8 +329,15 @@ void HeroChassisController::forwardKinematics(
   *wz = wheel_radius_ * 0.25 * (-w0 + w1 - w2 + w3) / k;
 }
 
+
 void HeroChassisController::publishOdometry(const ros::Time &time, double vx,
                                             double vy, double wz) {
+  if (!last_odom_publish_time_.isZero() &&
+      (time - last_odom_publish_time_).toSec() < 0.02) {
+    return;
+      }
+  last_odom_publish_time_ = time;
+  
   tf::Transform transform;
   transform.setOrigin(tf::Vector3(odom_x_, odom_y_, 0.0));
   transform.setRotation(tf::createQuaternionFromYaw(odom_theta_));
