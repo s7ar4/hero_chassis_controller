@@ -22,7 +22,7 @@ controller:
     # ---- 速度指令坐标系 ----
     # chassis: /cmd_vel 在底盘坐标系下（默认）
     # world  : /cmd_vel 在世界坐标系下，控制器用 tf 旋转到底盘坐标系
-    velocity_mode: world
+    velocity_mode: chassis
     world_frame: odom
     odom_frame: odom
     base_frame: base_link

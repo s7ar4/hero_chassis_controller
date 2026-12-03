@@ -23,7 +23,8 @@
 - [catkin_tools](https://catkin-tools.readthedocs.io/)（作业要求用 `catkin build`，不用 `catkin_make`）
 - `ros_control`、`controller_manager`、`control_toolbox`、`tf`、`realtime_tools`、`pluginlib`
 - 仿真部分：`rm_description_for_task`（模型）、`rm_gazebo`（提供 `RmRobotHWSim` 硬件接口）
-- 可选：`rqt_plot`、`rqt_reconfigure`、`teleop_twist_keyboard`
+- 实车部分：`rm_hw`（提供 `RmRobotHW` 与 SocketCAN 电机驱动）
+- 可选：`plotjuggler`、`rviz`、`rqt_plot`、`rqt_reconfigure`、`teleop_twist_keyboard`
 
 ## 编译
 
@@ -33,7 +34,7 @@
 source /opt/ros/noetic/setup.bash
 cd ~/ros1_ws
 rosdep install --from-paths src --ignore-src -r -y
-catkin build hero_chassis_controller rm_description_for_task rm_gazebo
+catkin build hero_chassis_controller rm_description_for_task rm_gazebo rm_hw
 source devel/setup.bash
 ```
 
@@ -58,6 +59,32 @@ roslaunch hero_chassis_controller run_hero_sim.launch
 ```bash
 rosservice call /controller_manager/list_controllers
 rostopic list | grep -E 'cmd_vel|odom|target_wheel_speeds'
+```
+
+### 实车运行（rm_hw + M3508 / C620）
+
+宿主机先拉起 `can1`（1 Mbps）并授权容器 GUI（如在容器内运行）：
+
+```bash
+sudo ip link set can1 down
+sudo ip link set can1 type can bitrate 1000000
+sudo ip link set can1 up
+xhost +local:root
+```
+
+加载实车硬件驱动与控制器（`hero_hw.yaml` 配置 `can1` 与电调 ID、`thread_priority: 95`）：
+
+```bash
+roslaunch hero_chassis_controller run_hero_real.launch
+```
+
+实车调参时可配合以下工具观测与控制：
+
+```bash
+rosrun plotjuggler plotjuggler          # 对比 /target_wheel_speeds 与 /joint_states
+rosrun rviz rviz                        # Fixed Frame 设为 odom，查看 RobotModel 与 /odom
+rosrun rqt_reconfigure rqt_reconfigure  # 在线调整各轮 PID 参数
+rostopic pub -r 10 /cmd_vel geometry_msgs/Twist '{linear: {x: 0.3}}'
 ```
 
 ### 只加载控制器（调试用）
@@ -199,6 +226,7 @@ hero_chassis_controller/
 ├── hero_chassis_controller_plugins.xml      # pluginlib 插件描述
 ├── config/
 │   ├── controllers.yaml                     # 控制器参数（几何、限幅、模式、PID）
+│   ├── hero_hw.yaml                         # 实车 rm_hw 配置（can1、循环频率、电调 ID）
 │   └── default.yaml                         # 模板遗留的普通节点参数
 ├── include/hero_chassis_controller/
 │   └── HeroChassisController.hpp
@@ -206,6 +234,7 @@ hero_chassis_controller/
 │   └── HeroChassisController.cpp
 ├── launch/
 │   ├── run_hero_sim.launch                  # Gazebo + 模型 + 控制器，一条命令
+│   ├── run_hero_real.launch                 # 实车 rm_hw + 模型 + 控制器，一条命令
 │   ├── load_hero_controller.launch          # 只加载控制器（配合 attach 调试）
 │   ├── hero_chassis_controller.launch       # 模板遗留：普通节点
 │   └── hero_chassis_controller_overlying_params.launch

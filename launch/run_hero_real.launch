@@ -1,0 +1,24 @@
+<launch>
+  <!-- 实车模型描述：复用 hero.urdf.xacro，关闭 Gazebo 插件与麦轮小辊子 -->
+  <param name="robot_description"
+         command="$(find xacro)/xacro $(find rm_description_for_task)/urdf/hero/hero.urdf.xacro
+                  load_chassis:=true use_simulation:=false roller_type:=none"/>
+
+  <!-- rm_hw 硬件参数：电机换算系数与 CAN/电机配置 -->
+  <rosparam file="$(find rm_hw)/config/actuator_coefficient.yaml" command="load" ns="rm_hw"/>
+  <rosparam file="$(find hero_chassis_controller)/config/hero_hw.yaml" command="load"/>
+
+  <!-- 底盘控制器参数 -->
+  <rosparam file="$(find hero_chassis_controller)/config/controllers.yaml" command="load"/>
+
+  <!-- 启动实车硬件接口节点 -->
+  <node name="rm_hw" pkg="rm_hw" type="rm_hw" respawn="false" output="screen" clear_params="true"/>
+
+  <!-- 加载并启动底盘控制器与关节状态发布器 -->
+  <node name="hero_controller_spawner" pkg="controller_manager" type="spawner"
+        respawn="false" output="screen"
+        args="controller/hero_chassis_controller controller/joint_state_controller"/>
+
+  <!-- 发布机器人 TF，供 RViz 显示模型与里程计 -->
+  <node name="robot_state_publisher" pkg="robot_state_publisher" type="robot_state_publisher"/>
+</launch>
